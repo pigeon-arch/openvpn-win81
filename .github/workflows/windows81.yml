@@ -1,0 +1,73 @@
+name: Windows 8.1 build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            redist: x64
+          - arch: x86
+            redist: x86
+    name: Windows 8.1 ${{ matrix.arch }}
+    runs-on: windows-2022
+    env:
+      VCPKG_BINARY_SOURCES: clear;default,readwrite
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: lukka/get-cmake@a1a8216777d3cbbf5602c73b9ddd3e98257ecdc4
+
+      - name: Install rst2html
+        run: python -m pip install docutils
+
+      - name: Set up vcpkg
+        uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2
+        with:
+          vcpkgGitCommitId: aa51188912cc6622d21fef9663697914f94e2855
+          vcpkgJsonGlob: '**/windows/vcpkg.json'
+
+      - name: Configure
+        run: cmake --preset win-${{ matrix.arch }}-release -DBUILD_TESTING=OFF
+
+      - name: Build
+        run: cmake --build --preset win-${{ matrix.arch }}-release
+
+      - name: Collect files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Get-ChildItem out/build -Recurse -Include *.exe,*.dll |
+            Where-Object { $_.FullName -notmatch 'CMakeFiles|vcpkg_installed' } |
+            Copy-Item -Destination dist
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $crt = Get-ChildItem "$vs\VC\Redist\MSVC\14.4*\${{ matrix.redist }}\Microsoft.VC143.CRT" |
+            Sort-Object FullName | Select-Object -Last 1
+          if (-not $crt) { throw "Visual C++ 14.4x runtime not found" }
+          Copy-Item "$($crt.FullName)\*.dll" dist
+
+      - name: Check for Windows 10 only imports
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -Last 1
+          $banned = 'IsWow64Process2|SetInterfaceDnsSettings|SetThreadDescription|GetDpiForWindow|VirtualAlloc2|CreatePseudoConsole'
+          $bad = Get-ChildItem dist -Include *.exe,*.dll -Recurse | ForEach-Object {
+            $name = $_.Name
+            & $dumpbin.FullName /imports $_.FullName | Select-String $banned | ForEach-Object { "${name}: $_" }
+          }
+          if ($bad) { $bad; throw "Found imports that do not exist on Windows 8.1" }
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: openvpn-win81-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
